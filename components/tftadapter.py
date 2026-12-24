@@ -520,6 +520,11 @@ class TFTAdapter:
         if "M112" in line:
             self.event_loop.register_callback(self.klippy_apis.emergency_stop)
             return
+        # The G-code queue only runs once Klippy is ready, so a restart requested while Klippy is shut
+        # down (e.g. the TFT "Restart Klipper" button) must bypass it
+        if line.strip() in ("RESTART", "FIRMWARE_RESTART"):
+            self.event_loop.register_callback(self._restart_klippy, line.strip())
+            return
 
         parts = line.split()
         gcode = parts[0].strip()
@@ -553,6 +558,11 @@ class TFTAdapter:
         else:
             logging.warning("Unregistered command: %s", line)
             self._queue_task(line)
+
+    async def _restart_klippy(self, script: str) -> None:
+        """Restart Klippy without waiting for the G-code queue."""
+        logging.info("Processing gcode: %s", script)
+        self.ser_conn.command(await self.klippy_apis.do_restart(script))
 
     def _queue_task(self, task: Union[str, List[str], Tuple[FlexCallback, Any]]) -> None:
         """Queue a task for execution."""
