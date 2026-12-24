@@ -29,6 +29,7 @@ except ImportError:
     logging.error("Missing required dependencies: pyserial and/or jinja2")
     raise
 
+from ..common import KlippyState
 from ..utils import ServerError
 
 # Annotation imports
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from .power import PrinterPower
     from ..confighelper import ConfigHelper
     from .klippy_apis import KlippyAPI
+    from .klippy_connection import KlippyConnection
     from .file_manager.file_manager import FileManager
     from .database import MoonrakerDatabase
     from .machine import Machine
@@ -54,6 +56,9 @@ TEMPERATURE_TEMPLATE = (
     "B:{{ heater_bed.temperature | int }} /{{ heater_bed.target | int }} "
     "@:0 B@:0"
 )
+
+KLIPPER_STATE_INTERVAL = 5.
+KLIPPER_STATE_MESSAGE_MAX_LENGTH = 100
 
 PROBE_OFFSET_TEMPLATE = (
     "M851 X{{ printer_cfg.bltouch.x_offset | float - gcode_move.homing_origin[0] }} "
@@ -232,6 +237,7 @@ class TFTAdapter:
         self.temperature_report_task: Optional[asyncio.Task] = None
         self.position_report_task: Optional[asyncio.Task] = None
         self.print_status_report_task: Optional[asyncio.Task] = None
+        self.klipper_state_task: Optional[asyncio.Task] = None
 
         # Serial connection
         self.ser_conn = SerialConnection(config, self)
@@ -291,6 +297,12 @@ class TFTAdapter:
     def _register_server_events(self) -> None:
         """Register server event handlers."""
         self.server.register_event_handler(
+            "server:klippy_identified", self._send_klipper_state)
+        self.server.register_event_handler(
+            "server:klippy_started", self._send_klipper_state)
+        self.server.register_event_handler(
+            "server:klippy_ready", self._send_klipper_state)
+        self.server.register_event_handler(
             "server:klippy_ready", self._process_klippy_ready)
         self.server.register_event_handler(
             "server:klippy_shutdown", self._process_klippy_shutdown)
@@ -326,6 +338,36 @@ class TFTAdapter:
     async def component_init(self) -> None:
         """Initialize the component."""
         await self.ser_conn.connect()
+        if self.ser_conn.connected:
+            self.klipper_state_task = self.event_loop.create_task(
+                self._report_klipper_state())
+
+    async def close(self) -> None:
+        """Stop the Klipper state heartbeat on Moonraker shutdown."""
+        if self.klipper_state_task:
+            self.klipper_state_task.cancel()
+
+    def _send_klipper_state(self, *_event_args: Any) -> None:
+        """Send the current Klippy state as //klipper_state:<state>[:<message>]."""
+        if not self.ser_conn.connected:
+            return
+        klippy_connection: KlippyConnection = self.server.lookup_component(
+            "klippy_connection")
+        klippy_state = klippy_connection.state
+        line = f"//klipper_state:{klippy_state}"
+        if klippy_state in (KlippyState.SHUTDOWN, KlippyState.ERROR):
+            state_message = " ".join(klippy_connection.state_message.split())
+            state_message = state_message.encode("ascii", "ignore").decode("ascii")
+            state_message = state_message[:KLIPPER_STATE_MESSAGE_MAX_LENGTH]
+            if state_message:
+                line = f"{line}:{state_message}"
+        self.ser_conn.command(line)
+
+    async def _report_klipper_state(self) -> None:
+        """Resend the Klippy state periodically, independent of the G-code queue."""
+        while self.ser_conn.connected:
+            self._send_klipper_state()
+            await asyncio.sleep(KLIPPER_STATE_INTERVAL)
 
     async def get_item(self, item: Any) -> dict:
         """Retrieve an item from the Klippy object list."""
@@ -452,11 +494,13 @@ class TFTAdapter:
 
     def _process_klippy_shutdown(self) -> None:
         """Handle the event when Klippy shuts down."""
+        self._send_klipper_state()
         power: PrinterPower = self.server.lookup_component("power")
         power.set_device_power("printer", "off")
 
     def _process_klippy_disconnect(self) -> None:
         """Handle the event when Klippy disconnects."""
+        self._send_klipper_state()
         # Tell the TFT that the printer is "off"
         self.ser_conn.command("Reset Software")
         logging.info("Stopping autoreports")

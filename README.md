@@ -42,6 +42,23 @@ to your Moonraker configuration file:
     sudo systemctl restart moonraker
     ```
 
+## Klipper state protocol
+
+The adapter reports the Klippy state to the TFT with one line per message:
+
+```
+//klipper_state:<state>
+//klipper_state:<state>:<message>
+```
+
+- `<state>` is one of `startup`, `ready`, `shutdown`, `error`, `disconnected`.
+- `<message>` is only sent for `shutdown` and `error`: Klipper's `state_message`
+  collapsed to a single ASCII line (line breaks become spaces, non-ASCII is
+  dropped), at most 100 characters.
+- The line is sent on every Klippy state change, right after the serial port
+  connects, and as a heartbeat every 5 seconds while the port is open.
+- On disconnect, `//klipper_state:disconnected` is sent before `Reset Software`.
+
 ## Contributing
 
 Contributions are welcome! Please fork the repository and submit a pull request.
